@@ -8,11 +8,19 @@ let directoryColleges = [];
 let tfcCenters = [];
 let directoryDebounceTimeout = null;
 
+// --- Voice-First State Variables ---
+let speechRecognition = null;
+let isListening = false;
+let isVoiceOutputEnabled = true;
+let currentSpeechUtterance = null;
+let triggeredByVoice = false; // Tracks if input was spoken to toggle auto-readout
+
 // Initialize
 document.addEventListener("DOMContentLoaded", () => {
     initTheme();
     setupEventListeners();
     updateSidebarInfo();
+    initVoiceEngine(); // Initialize Speech-to-Text and Text-to-Speech Subsystems
 });
 
 function initTheme() {
@@ -36,6 +44,115 @@ function updateThemeUI(isLight) {
         icon.className = "fas fa-moon";
         label.textContent = "Dark Mode";
     }
+}
+
+function initVoiceEngine() {
+    window.SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (window.SpeechRecognition) {
+        speechRecognition = new window.SpeechRecognition();
+        speechRecognition.continuous = false;
+        // Setting to en-IN captures colloquial mixed language (Tanglish) exceptionally well
+        speechRecognition.lang = navigator.language.includes('ta') ? 'ta-IN' : 'en-IN';
+        speechRecognition.interimResults = false;
+        speechRecognition.maxAlternatives = 1;
+
+        speechRecognition.onstart = () => {
+            isListening = true;
+            document.getElementById("voice-input-btn").classList.add("listening");
+            document.getElementById("voice-wave-indicator").classList.remove("hidden");
+        };
+
+        speechRecognition.onresult = (event) => {
+            const transcript = event.results[0][0].transcript;
+            const inputField = document.getElementById("chat-input");
+            if (inputField) {
+                inputField.value = transcript;
+                triggeredByVoice = true; // Set flag to play natural audio response
+                sendMessage();
+            }
+        };
+
+        speechRecognition.onerror = (event) => {
+            console.error("Speech Engine Error context:", event.error, event.message);
+            
+            // Strategic guidance based on native browser security blocks
+            if (event.error === 'not-allowed') {
+                showToast("Microphone access blocked! Click the Lock icon next to the URL to allow it.", "error");
+            } else if (event.error === 'no-speech') {
+                // Silent timeout fallback when user doesn't say anything
+            } else if (event.error === 'service-not-allowed') {
+                showToast("Speech service blocked. Ensure you are using http://localhost:8000 instead of the IP address.", "error");
+            } else {
+                showToast(`Speech recognition issue: ${event.error}`, "error");
+            }
+            stopVoiceListening();
+        };
+
+        speechRecognition.onend = () => {
+            stopVoiceListening();
+        };
+    } else {
+        // Fallback gracefully for un-supported environments
+        const voiceBtn = document.getElementById("voice-input-btn");
+        if (voiceBtn) voiceBtn.style.display = "none";
+        console.warn("Web Speech API is not natively supported in this browser window.");
+    }
+}
+
+function stopVoiceListening() {
+    isListening = false;
+    const voiceBtn = document.getElementById("voice-input-btn");
+    const waveIndicator = document.getElementById("voice-wave-indicator");
+    if (voiceBtn) voiceBtn.classList.remove("listening");
+    if (waveIndicator) waveIndicator.classList.add("hidden");
+    if (speechRecognition) speechRecognition.stop();
+}
+
+function toggleVoiceListening() {
+    if (window.speechSynthesis) window.speechSynthesis.cancel(); // Mute bot if user wants to speak
+    if (isListening) {
+        stopVoiceListening();
+    } else {
+        if (speechRecognition) {
+            speechRecognition.lang = navigator.language.includes('ta') ? 'ta-IN' : 'en-IN';
+            
+            try {
+                // This line forces the browser to show its native permission pop-up
+                speechRecognition.start(); 
+            } catch (err) {
+                console.error("Failed to start speech recognition:", err);
+            }
+        }
+    }
+}
+
+function speakText(text) {
+    if (!isVoiceOutputEnabled || !window.speechSynthesis) return;
+
+    // Flush active voice audio queues completely
+    window.speechSynthesis.cancel();
+
+    // Purge HTML structural tags, markdown code blocks, and hashes for fluid spoken logs
+    let cleanText = text.replace(/<\/?[^>]+(>|$)/g, "");
+    cleanText = cleanText.replace(/[\*\#\-\`\_]/g, "");
+    cleanText = cleanText.replace(/Strategy Tip/gi, "Here is a counselling tip: ");
+
+    // Chop paragraph blocks into discrete sentences to bypass chromium size drops
+    const sentences = cleanText.match(/[^.!?]+[.!?]+(\s|$)/g) || [cleanText];
+    
+    sentences.forEach(sentence => {
+        const utterance = new SpeechSynthesisUtterance(sentence.trim());
+        const voices = window.speechSynthesis.getVoices();
+        
+        // Prioritize natural local standard dialect anchors (en-IN or ta-IN)
+        const preferredVoice = voices.find(v => v.lang === 'en-IN' || v.lang === 'ta-IN' || v.lang.includes('en'));
+        if (preferredVoice) utterance.voice = preferredVoice;
+
+        utterance.rate = 1.05;  // Balanced warm speech cadence
+        utterance.pitch = 1.0;
+        
+        window.speechSynthesis.speak(utterance);
+    });
 }
 
 function setupEventListeners() {
@@ -76,6 +193,40 @@ function setupEventListeners() {
         if (e.key === "Enter") sendMessage();
     });
 
+    // Voice Engine Controls
+    const voiceBtn = document.getElementById("voice-input-btn");
+    if (voiceBtn) {
+        voiceBtn.addEventListener("click", () => {
+            toggleVoiceListening();
+        });
+    }
+
+    const muteBtn = document.getElementById("mute-output-btn");
+    if (muteBtn) {
+        muteBtn.addEventListener("click", () => {
+            isVoiceOutputEnabled = !isVoiceOutputEnabled;
+            muteBtn.classList.toggle("active", isVoiceOutputEnabled);
+            const icon = muteBtn.querySelector("i");
+            if (isVoiceOutputEnabled) {
+                icon.className = "fas fa-volume-up";
+                showToast("Voice response enabled", "success");
+            } else {
+                icon.className = "fas fa-volume-mute";
+                window.speechSynthesis.cancel();
+                showToast("Voice response muted", "info");
+            }
+        });
+    }
+
+    // Cancel active TTS speaking layout instantly if the user interacts via typing
+    const chatInputBox = document.getElementById("chat-input");
+    if (chatInputBox) {
+        chatInputBox.addEventListener("keydown", () => {
+            triggeredByVoice = false; // Stop auto auditory readouts
+            if (window.speechSynthesis) window.speechSynthesis.cancel();
+        });
+    }
+
     // Finder
     document.getElementById("find-colleges-btn").addEventListener("click", findColleges);
     
@@ -94,6 +245,7 @@ function setupEventListeners() {
     if (clearMemoryBtn) {
         clearMemoryBtn.addEventListener("click", () => {
             sessionId = uuidv4();
+            if (window.speechSynthesis) window.speechSynthesis.cancel();
             document.getElementById("chat-container").innerHTML = `
                 <div class="chat-message bot">
                     <div class="message-content">Memory cleared. How can I help you today?</div>
@@ -122,6 +274,7 @@ function setupEventListeners() {
             const input = document.getElementById("chat-input");
             if (input) {
                 input.value = prompt;
+                triggeredByVoice = false; // Preset cards are click driven actions, bypass speech synthesis
                 sendMessage();
             }
         });
@@ -213,13 +366,21 @@ async function sendMessage() {
 
         if (!response.ok) {
             const errorData = await response.json();
-            throw new Error(JSON.stringify(errorData.detail) || "Server error");
+            throw new Error(errorData.detail || "Server error");
         }
 
         const data = await response.json();
         removeLoadingMessage(loadingId);
 
         let answerText = data.answer;
+
+        // --- Voice Synthesis Output Processing Hook ---
+        if (triggeredByVoice) {
+            let voicePlaybackPayload = data.strategy_alert ? (data.strategy_alert + ". " + answerText) : answerText;
+            speakText(voicePlaybackPayload);
+            triggeredByVoice = false; // Clear tracing state safely
+        }
+
         // Parse 10-digit phone numbers and replace with clickable tel links
         answerText = answerText.replace(/\b\d{10}\b/g, (match) => {
             return `<a href="tel:${match}" class="chat-callable-link"><i class="fas fa-phone-alt"></i> ${match}</a>`;
@@ -279,7 +440,7 @@ async function findColleges() {
 
         if (!response.ok) {
             const errorData = await response.json();
-            throw new Error(JSON.stringify(errorData.detail) || "Server error");
+            throw new Error(errorData.detail || "Server error");
         }
 
         allRecommendations = await response.json();
@@ -459,7 +620,6 @@ function renderDirectory(data) {
     });
 }
 
-
 async function showProfile(code) {
     showLoader(true);
     try {
@@ -601,9 +761,9 @@ async function loadChoices() {
                             <h4 style="margin-bottom: 0.35rem; font-size: 1.05rem;">${c.name}</h4>
                             <div class="location-tag" style="display: flex; flex-wrap: wrap; gap: 0.8rem; font-size: 0.78rem;">
                                 <span><i class="fas fa-university"></i> CODE: ${c.code}</span>
-                                <span>&bull;</span>
+                                <span>•</span>
                                 <span><i class="fas fa-graduation-cap"></i> ${c.branch}</span>
-                                <span>&bull;</span>
+                                <span>•</span>
                                 <span><i class="fas fa-map-marker-alt"></i> ${c.district || 'Tamil Nadu'}</span>
                             </div>
                         </div>
@@ -680,23 +840,18 @@ function renderTFC(tfcs) {
     }
     
     // Parse a raw contact string from DB. Format is "Name\nRole\nPhone" (newline-delimited)
-    // Example: "Dr K Lakshmi\nPrincipal\n9486229115"
     const parseContact = (text) => {
         if (!text) return null;
         
-        // Split by newline — DB stores as: line1=name, line2=role, line3=phone
         const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-        
         let name = '';
         let role = '';
         let phone = null;
         
         for (const line of lines) {
             if (/^\d{10}$/.test(line)) {
-                // Pure 10-digit phone number
                 phone = line;
             } else if (!phone && /\d{10}/.test(line)) {
-                // Line contains a 10-digit phone mixed with text
                 phone = line.match(/\d{10}/)[0];
                 const remaining = line.replace(/\d{10}/, '').trim();
                 if (remaining && !name) name = remaining;
@@ -709,7 +864,6 @@ function renderTFC(tfcs) {
         }
         
         if (!name) name = 'Contact Person';
-        
         return { name, role, phone };
     };
 
@@ -720,7 +874,7 @@ function renderTFC(tfcs) {
         const person1 = parseContact(t.coordinator);
         const person2 = parseContact(t.contact);
         
-        // Clean newlines from address for display and maps
+        // Clean newlines from address for display and standard secure maps routing
         const displayAddress = (t.name_address || '').replace(/\n/g, ', ').replace(/,\s*,/g, ',').trim();
         const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(displayAddress)}`;
         
@@ -802,7 +956,6 @@ function showTfcDetailsModal(tfc) {
     const modalOverlay = document.createElement("div");
     modalOverlay.className = "tfc-modal-overlay";
     
-    // Reuse the same parser — DB format is "Name\nRole\nPhone"
     const parseContact = (text) => {
         if (!text) return null;
         const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0);
@@ -894,7 +1047,6 @@ function showTfcDetailsModal(tfc) {
         </div>
     `;
     
-    // Close events
     const closeModal = () => {
         modalOverlay.style.animation = "modalFadeOut 0.22s ease forwards";
         modalOverlay.querySelector(".tfc-modal-content").style.animation = "modalScaleOut 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards";
@@ -906,7 +1058,6 @@ function showTfcDetailsModal(tfc) {
     modalOverlay.querySelector(".tfc-modal-close").addEventListener("click", closeModal);
     modalOverlay.querySelector(".close-btn").addEventListener("click", closeModal);
     
-    // Close on overlay click
     modalOverlay.addEventListener("click", (e) => {
         if (e.target === modalOverlay) closeModal();
     });
@@ -1017,7 +1168,7 @@ function showToast(message, type = "info") {
     }
     
     toast.innerHTML = `
-        <div class="toast-icon"><i class="fas ${icon}"></i></div>
+        <div class="toast-icon"><i class="fas ${icon}\"></i></div>
         <div class="toast-content">
             <div class="toast-title">${title}</div>
             <div class="toast-message">${message}</div>
